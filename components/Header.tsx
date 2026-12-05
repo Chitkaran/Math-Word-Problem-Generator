@@ -4,6 +4,7 @@ import { auth, googleProvider, signInWithPopup, signOut } from '../firebase';
 import { motion, AnimatePresence } from 'motion/react';
 import type { User as FirebaseUser } from 'firebase/auth';
 import type { UserProfile } from '../types';
+import { FREE_MONTHLY_QUOTA, TEACHER_MONTHLY_QUOTA } from '../constants';
 
 interface WorksheetHistoryItem {
   id: string;
@@ -146,12 +147,20 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
                           Pro
                         </span>
                       </>
+                    ) : userProfile?.plan === 'teacher' ? (
+                      <>
+                        <Zap className="h-4 w-4 text-amber-300 flex-shrink-0" />
+                        <span className="hidden sm:inline text-white">Teacher Plan:</span>
+                        <span className="font-extrabold text-white">
+                          {Math.max(0, (userProfile?.quotaLimit ?? TEACHER_MONTHLY_QUOTA) - (userProfile?.generationsUsedThisMonth ?? 0))}/{userProfile?.quotaLimit ?? TEACHER_MONTHLY_QUOTA}
+                        </span>
+                      </>
                     ) : (
                       <>
                         <Zap className="h-4 w-4 text-white flex-shrink-0" />
                         <span className="hidden sm:inline text-white">Free Quota:</span>
                         <span className="font-extrabold text-white">
-                          {Math.max(0, (userProfile?.quotaLimit ?? 30) - (userProfile?.generationsUsedThisMonth ?? 0))}/30
+                          {Math.max(0, (userProfile?.quotaLimit ?? FREE_MONTHLY_QUOTA) - (userProfile?.generationsUsedThisMonth ?? 0))}/{userProfile?.quotaLimit ?? FREE_MONTHLY_QUOTA}
                         </span>
                       </>
                     )}

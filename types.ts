@@ -55,10 +55,14 @@ export interface UserProfile {
   userId: string;
   email: string;
   displayName: string;
-  plan: 'free' | 'unlimited';
-  quotaLimit: number; // 30 per month on free tier
+  plan: 'free' | 'teacher' | 'unlimited';
+  quotaLimit: number; // 3/mo on free, 60/mo on teacher, unlimited on unlimited pro
   generationsUsedThisMonth: number;
   currentMonth: string; // "YYYY-MM"
+  stripeCustomerId?: string;
+  stripeSubscriptionId?: string;
+  stripeSessionId?: string;
+  subscriptionStatus?: string;
   lastGeneratedAt?: string;
   updatedAt: string;
 }

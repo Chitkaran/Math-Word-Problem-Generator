@@ -2,12 +2,21 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // Default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
     // ===============================================================
     // Helper Functions
     // ===============================================================
 
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
     function isAuthenticated() {
-      return request.auth != null;
+      return request.auth != null && request.auth.token.email_verified == true;
     }
 
     function isOwner(userId) {
@@ -16,41 +25,60 @@ service cloud.firestore {
 
     function isAdmin() {
       return isAuthenticated() &&
+        request.auth.token.email != null &&
         (
-          request.auth.token.email == "aiteachertools.ca@gmail.com" ||
-          (request.auth.token.email != null && request.auth.token.email.lower() == "aiteachertools.ca@gmail.com") ||
-          request.auth.token.email == "chitkaran@gmail.com" ||
-          (request.auth.token.email != null && request.auth.token.email.lower() == "chitkaran@gmail.com")
+          request.auth.token.email.lower() == "aiteachertools.ca@gmail.com" ||
+          request.auth.token.email.lower() == "chitkaran@gmail.com"
         );
     }
 
     function isValidUserProfile(data) {
-      return data.userId is string &&
-             data.email is string &&
-             (data.plan == "free" || data.plan == "unlimited") &&
-             data.quotaLimit is number &&
-             data.generationsUsedThisMonth is number &&
-             data.currentMonth is string &&
-             data.updatedAt is string;
+      return data.keys().hasAll(['userId', 'email', 'plan', 'quotaLimit', 'generationsUsedThisMonth', 'currentMonth', 'updatedAt']) &&
+             data.keys().hasOnly([
+               'userId', 'email', 'displayName', 'plan', 'quotaLimit',
+               'generationsUsedThisMonth', 'currentMonth', 'stripeCustomerId',
+               'stripeSubscriptionId', 'stripeSessionId', 'subscriptionStatus',
+               'lastGeneratedAt', 'updatedAt'
+             ]) &&
+             data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
+             data.email is string && data.email.size() > 0 && data.email.size() <= 320 &&
+             (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 200)) &&
+             (data.plan == "free" || data.plan == "teacher" || data.plan == "unlimited") &&
+             data.quotaLimit is number && data.quotaLimit >= 0 && data.quotaLimit <= 1000000 &&
+             data.generationsUsedThisMonth is number && data.generationsUsedThisMonth >= 0 && data.generationsUsedThisMonth <= 1000000 &&
+             data.currentMonth is string && data.currentMonth.size() <= 20 &&
+             (!('stripeCustomerId' in data) || (data.stripeCustomerId is string && data.stripeCustomerId.size() <= 128)) &&
+             (!('stripeSubscriptionId' in data) || (data.stripeSubscriptionId is string && data.stripeSubscriptionId.size() <= 128)) &&
+             (!('stripeSessionId' in data) || (data.stripeSessionId is string && data.stripeSessionId.size() <= 200)) &&
+             (!('subscriptionStatus' in data) || (data.subscriptionStatus is string && data.subscriptionStatus.size() <= 64)) &&
+             (!('lastGeneratedAt' in data) || (data.lastGeneratedAt is string && data.lastGeneratedAt.size() <= 64)) &&
+             data.updatedAt is string && data.updatedAt.size() <= 64;
     }
 
     function isValidWorksheet(data) {
-      return data.userId is string &&
-             data.mathConcept is string && data.mathConcept.size() > 0 && data.mathConcept.size() < 200 &&
-             data.gradeLevel is string &&
-             data.numberOfQuestions is number &&
+      return data.keys().hasAll(['userId', 'mathConcept', 'gradeLevel', 'numberOfQuestions', 'content', 'createdAt', 'lastSync']) &&
+             data.keys().hasOnly(['id', 'userId', 'mathConcept', 'gradeLevel', 'numberOfQuestions', 'content', 'createdAt', 'lastSync']) &&
+             data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
+             data.mathConcept is string && data.mathConcept.size() > 0 && data.mathConcept.size() <= 200 &&
+             data.gradeLevel is string && data.gradeLevel.size() > 0 && data.gradeLevel.size() <= 32 &&
+             data.numberOfQuestions is number && data.numberOfQuestions >= 1 && data.numberOfQuestions <= 100 &&
              data.content is map &&
-             data.createdAt is string &&
-             data.lastSync is string;
+             data.createdAt is string && data.createdAt.size() <= 64 &&
+             data.lastSync is string && data.lastSync.size() <= 64;
     }
 
     function isValidGlobalGeneration(data) {
-      return data.teacherUid is string &&
-             data.teacherEmail is string &&
-             data.mathConcept is string &&
-             data.gradeLevel is string &&
+      return data.keys().hasAll(['teacherUid', 'teacherEmail', 'mathConcept', 'gradeLevel', 'content', 'createdAt']) &&
+             data.keys().hasOnly(['id', 'teacherUid', 'teacherEmail', 'teacherName', 'mathConcept', 'gradeLevel', 'genre', 'numberOfQuestions', 'content', 'createdAt']) &&
+             data.teacherUid is string && data.teacherUid.size() > 0 && data.teacherUid.size() <= 128 &&
+             data.teacherEmail is string && data.teacherEmail.size() > 0 && data.teacherEmail.size() <= 320 &&
+             (!('teacherName' in data) || (data.teacherName is string && data.teacherName.size() <= 200)) &&
+             data.mathConcept is string && data.mathConcept.size() > 0 && data.mathConcept.size() <= 200 &&
+             data.gradeLevel is string && data.gradeLevel.size() > 0 && data.gradeLevel.size() <= 32 &&
+             (!('genre' in data) || (data.genre is string && data.genre.size() <= 100)) &&
+             (!('numberOfQuestions' in data) || (data.numberOfQuestions is number && data.numberOfQuestions >= 1 && data.numberOfQuestions <= 100)) &&
              data.content is map &&
-             data.createdAt is string;
+             data.createdAt is string && data.createdAt.size() <= 64;
     }
 
     function isRecent(timeStr) {
@@ -63,46 +91,53 @@ service cloud.firestore {
 
     // User profile and subcollections
     match /users/{userId} {
-      allow get: if isOwner(userId) || isAdmin();
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
-      allow create, update: if (isOwner(userId) && request.resource.data.userId == request.auth.uid && isValidUserProfile(request.resource.data)) || isAdmin();
-      allow delete: if isAdmin();
+      allow create: if isValidId(userId) &&
+                      isOwner(userId) &&
+                      isValidUserProfile(request.resource.data) &&
+                      request.resource.data.userId == request.auth.uid;
+      allow update: if isValidId(userId) &&
+                      isValidUserProfile(request.resource.data) &&
+                      (
+                        (isOwner(userId) && request.resource.data.userId == resource.data.userId) ||
+                        isAdmin()
+                      );
+      allow delete: if isValidId(userId) && isAdmin();
 
       match /worksheets/{worksheetId} {
-        allow get, list: if isOwner(userId) || isAdmin();
-        
-        allow create: if isOwner(userId) && 
+        allow get: if isValidId(userId) && isValidId(worksheetId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+
+        allow create: if isValidId(userId) && isValidId(worksheetId) &&
+                        isOwner(userId) &&
                         isValidWorksheet(request.resource.data) &&
                         request.resource.data.userId == request.auth.uid &&
                         isRecent(request.resource.data.createdAt);
-                        
-        allow update: if isOwner(userId) && 
+
+        allow update: if isValidId(userId) && isValidId(worksheetId) &&
+                        isOwner(userId) &&
                         isValidWorksheet(request.resource.data) &&
                         request.resource.data.userId == resource.data.userId &&
                         request.resource.data.createdAt == resource.data.createdAt &&
                         isRecent(request.resource.data.lastSync);
-                        
-        allow delete: if isOwner(userId) || isAdmin();
+
+        allow delete: if isValidId(userId) && isValidId(worksheetId) && (isOwner(userId) || isAdmin());
       }
     }
 
     // Global Archive of all teacher generations
-    // - Any authenticated teacher can append their generation here
-    // - ONLY admin (aiteachertools.ca@gmail.com) can view/read/list/delete
-    // - Hidden from regular users
     match /global_generations/{generationId} {
-      allow create: if isAuthenticated() &&
+      allow create: if isValidId(generationId) &&
+                      isAuthenticated() &&
                       isValidGlobalGeneration(request.resource.data) &&
                       request.resource.data.teacherUid == request.auth.uid &&
                       isRecent(request.resource.data.createdAt);
 
-      allow read, list, delete: if isAdmin();
+      allow get: if isValidId(generationId) && isAdmin();
+      allow list: if isAdmin();
+      allow delete: if isValidId(generationId) && isAdmin();
       allow update: if false; // Archive is immutable
-    }
-
-    // Default deny
-    match /{document=**} {
-      allow read, write: if false;
     }
   }
 }

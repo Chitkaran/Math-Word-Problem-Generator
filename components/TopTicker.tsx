@@ -4,12 +4,14 @@ import type { UserProfile } from '../types';
 import type { User as FirebaseUser } from 'firebase/auth';
 import { signOut } from 'firebase/auth';
 import { auth } from '../firebase';
+import { FREE_MONTHLY_QUOTA, TEACHER_MONTHLY_QUOTA, TEACHER_MONTHLY_PRICE, PRO_MONTHLY_PRICE } from '../constants';
 
 interface TopTickerProps {
   user?: FirebaseUser | null;
   onOpenSignIn?: () => void;
   userProfile?: UserProfile | null;
   onOpenUserArea?: () => void;
+  onOpenUpgrade?: () => void;
   isAdmin?: boolean;
   onOpenAdminArchive?: () => void;
 }
@@ -19,6 +21,7 @@ export const TopTicker: React.FC<TopTickerProps> = ({
   onOpenSignIn,
   userProfile,
   onOpenUserArea,
+  onOpenUpgrade,
   isAdmin,
   onOpenAdminArchive
 }) => {
@@ -137,12 +140,31 @@ export const TopTicker: React.FC<TopTickerProps> = ({
                 </span>
                 {userProfile?.plan === 'unlimited' ? (
                   <span className="px-1.5 py-0.2 rounded-full bg-purple-100 text-purple-700 text-[9px] font-black uppercase">PRO</span>
+                ) : userProfile?.plan === 'teacher' ? (
+                  <span className="flex items-center gap-1">
+                    <span className="px-1.5 py-0.2 rounded-full bg-indigo-100 text-indigo-700 text-[9px] font-black uppercase">TEACHER</span>
+                    <span className="text-[10px] text-indigo-600 font-bold">
+                      {Math.max(0, (userProfile?.quotaLimit ?? TEACHER_MONTHLY_QUOTA) - (userProfile?.generationsUsedThisMonth ?? 0))}/{userProfile?.quotaLimit ?? TEACHER_MONTHLY_QUOTA}
+                    </span>
+                  </span>
                 ) : (
                   <span className="text-[10px] text-indigo-600 font-bold">
-                    {Math.max(0, (userProfile?.quotaLimit ?? 30) - (userProfile?.generationsUsedThisMonth ?? 0))}/30
+                    {Math.max(0, (userProfile?.quotaLimit ?? FREE_MONTHLY_QUOTA) - (userProfile?.generationsUsedThisMonth ?? 0))}/{userProfile?.quotaLimit ?? FREE_MONTHLY_QUOTA}
                   </span>
                 )}
               </button>
+
+              {userProfile?.plan !== 'unlimited' && onOpenUpgrade && (
+                <button
+                  type="button"
+                  onClick={onOpenUpgrade}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded-full bg-gradient-to-r from-amber-400 to-amber-500 hover:from-amber-300 hover:to-amber-400 text-slate-950 text-[10px] font-black uppercase tracking-wide shadow-2xs transition-all cursor-pointer"
+                  title={`Upgrade to The Teacher (${TEACHER_MONTHLY_PRICE}/mo) or Unlimited Pro (${PRO_MONTHLY_PRICE}/mo) via Stripe`}
+                >
+                  <Crown className="h-3 w-3 fill-slate-950" />
+                  <span>Go Pro</span>
+                </button>
+              )}
 
               <button
                 type="button"

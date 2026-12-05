@@ -37,6 +37,7 @@ import {
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { collection, query, orderBy, onSnapshot, deleteDoc, doc, updateDoc, getDocs } from 'firebase/firestore';
 import type { GlobalGeneration, GeneratedProblem, UserProfile, SavedWorksheet } from '../types';
+import { FREE_MONTHLY_QUOTA, TEACHER_MONTHLY_QUOTA, TEACHER_MONTHLY_PRICE, PRO_MONTHLY_PRICE } from '../constants';
 import { motion, AnimatePresence } from 'motion/react';
 
 interface AdminArchiveModalProps {
@@ -66,14 +67,14 @@ export const AdminArchiveModal: React.FC<AdminArchiveModalProps> = ({
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [isUsersLoading, setIsUsersLoading] = useState(true);
   const [userSearchTerm, setUserSearchTerm] = useState('');
-  const [userPlanFilter, setUserPlanFilter] = useState<'all' | 'free' | 'unlimited'>('all');
+  const [userPlanFilter, setUserPlanFilter] = useState<'all' | 'free' | 'teacher' | 'unlimited'>('all');
   const [userSortBy, setUserSortBy] = useState<'updated' | 'usage' | 'name' | 'email'>('updated');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   // Edit User Quota/Plan Modal
   const [editingUser, setEditingUser] = useState<UserProfile | null>(null);
-  const [editPlan, setEditPlan] = useState<'free' | 'unlimited'>('free');
-  const [editQuotaLimit, setEditQuotaLimit] = useState<number>(30);
+  const [editPlan, setEditPlan] = useState<'free' | 'teacher' | 'unlimited'>('free');
+  const [editQuotaLimit, setEditQuotaLimit] = useState<number>(FREE_MONTHLY_QUOTA);
   const [editUsage, setEditUsage] = useState<number>(0);
   const [isSavingUser, setIsSavingUser] = useState(false);
   const [deletingUser, setDeletingUser] = useState<UserProfile | null>(null);
@@ -147,8 +148,9 @@ export const AdminArchiveModal: React.FC<AdminArchiveModalProps> = ({
   // Open User Edit Modal
   const handleOpenEditUser = (u: UserProfile) => {
     setEditingUser(u);
-    setEditPlan(u.plan || 'free');
-    setEditQuotaLimit(u.quotaLimit ?? 30);
+    const plan = u.plan || 'free';
+    setEditPlan(plan);
+    setEditQuotaLimit(u.quotaLimit ?? (plan === 'teacher' ? TEACHER_MONTHLY_QUOTA : plan === 'unlimited' ? 999999 : FREE_MONTHLY_QUOTA));
     setEditUsage(u.generationsUsedThisMonth ?? 0);
   };
 
@@ -265,7 +267,7 @@ export const AdminArchiveModal: React.FC<AdminArchiveModalProps> = ({
       `"${(u.displayName || '').replace(/"/g, '""')}"`,
       `"${u.email || ''}"`,
       `"${u.plan || 'free'}"`,
-      u.quotaLimit ?? 30,
+      u.quotaLimit ?? FREE_MONTHLY_QUOTA,
       u.generationsUsedThisMonth ?? 0,
       `"${u.currentMonth || ''}"`,
       `"${u.updatedAt || ''}"`
@@ -538,8 +540,9 @@ export const AdminArchiveModal: React.FC<AdminArchiveModalProps> = ({
                     className="bg-slate-100 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs font-bold text-slate-700 focus:outline-none"
                   >
                     <option value="all">All Plans</option>
-                    <option value="free">Free Tier (30/mo)</option>
-                    <option value="unlimited">Unlimited Tier</option>
+                    <option value="free">Free Tier ({FREE_MONTHLY_QUOTA}/mo)</option>
+                    <option value="teacher">The Teacher ({TEACHER_MONTHLY_QUOTA}/mo)</option>
+                    <option value="unlimited">Unlimited Pro</option>
                   </select>
                 </div>
 
@@ -598,7 +601,8 @@ export const AdminArchiveModal: React.FC<AdminArchiveModalProps> = ({
                       <tbody className="divide-y divide-slate-100 text-xs">
                         {filteredUsers.map((u) => {
                           const isUnlimited = u.plan === 'unlimited';
-                          const quotaLimit = u.quotaLimit ?? 30;
+                          const isTeacherPlan = u.plan === 'teacher';
+                          const quotaLimit = u.quotaLimit ?? (isTeacherPlan ? TEACHER_MONTHLY_QUOTA : FREE_MONTHLY_QUOTA);
                           const usedCount = u.generationsUsedThisMonth ?? 0;
                           const usagePercent = isUnlimited ? 0 : Math.min(100, Math.round((usedCount / quotaLimit) * 100));
                           const isQuotaExceeded = !isUnlimited && usedCount >= quotaLimit;
@@ -652,7 +656,12 @@ export const AdminArchiveModal: React.FC<AdminArchiveModalProps> = ({
                                 {isUnlimited ? (
                                   <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-black bg-gradient-to-r from-amber-100 to-amber-200 text-amber-900 border border-amber-300">
                                     <Crown className="w-3 h-3 text-amber-600" />
-                                    <span>Unlimited</span>
+                                    <span>Unlimited Pro</span>
+                                  </span>
+                                ) : isTeacherPlan ? (
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-indigo-100 text-indigo-800 border border-indigo-200">
+                                    <Sparkles className="w-3 h-3 text-indigo-600" />
+                                    <span>The Teacher ({quotaLimit}/mo)</span>
                                   </span>
                                 ) : (
                                   <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-slate-100 text-slate-700 border border-slate-200">
@@ -1274,6 +1283,29 @@ export const AdminArchiveModal: React.FC<AdminArchiveModalProps> = ({
                     </a>
                   </div>
 
+                  <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-xs font-black text-indigo-700">STRIPE_SECRET_KEY</span>
+                        <span className="px-1.5 py-0.5 bg-indigo-100 text-indigo-800 text-[10px] font-bold rounded">
+                          Required for Pro
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-500">
+                        Your Stripe Secret Key (<code className="font-mono text-slate-700">sk_live_...</code> or <code className="font-mono text-slate-700">sk_test_...</code>). Automatically bills The Teacher ({TEACHER_MONTHLY_PRICE}/mo) or Unlimited Pro ({PRO_MONTHLY_PRICE}/mo) based on user selection.
+                      </p>
+                    </div>
+                    <a
+                      href="https://dashboard.stripe.com/apikeys"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold transition-colors cursor-pointer shrink-0 shadow-sm"
+                    >
+                      <span>Get Stripe Key</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  </div>
+
                   <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-200 text-blue-900 text-xs">
                     <p className="font-bold">ℹ️ Note regarding PORT:</p>
                     <p className="text-blue-700 mt-0.5">
@@ -1330,6 +1362,8 @@ export const AdminArchiveModal: React.FC<AdminArchiveModalProps> = ({
       - key: NODE_ENV
         value: production
       - key: GEMINI_API_KEY
+        sync: false
+      - key: STRIPE_SECRET_KEY
         sync: false`, 'yaml_spec')}
                     className="flex items-center gap-1.5 text-xs font-bold text-purple-600 hover:text-purple-700 cursor-pointer"
                   >
@@ -1348,13 +1382,15 @@ export const AdminArchiveModal: React.FC<AdminArchiveModalProps> = ({
     name: math-word-problem-generator
     env: node
     plan: free
-    buildCommand: npm install && npm run build
+    buildCommand: npm install --include=dev && npm run build
     startCommand: npm run start
     healthCheckPath: /api/health
     envVars:
       - key: NODE_ENV
         value: production
       - key: GEMINI_API_KEY
+        sync: false
+      - key: STRIPE_SECRET_KEY
         sync: false`}
                 </pre>
               </div>
@@ -1399,11 +1435,14 @@ export const AdminArchiveModal: React.FC<AdminArchiveModalProps> = ({
                     <label className="block text-xs font-bold text-slate-700 mb-1.5">
                       Subscription Plan
                     </label>
-                    <div className="grid grid-cols-2 gap-2">
+                    <div className="grid grid-cols-3 gap-2">
                       <button
                         type="button"
-                        onClick={() => setEditPlan('free')}
-                        className={`p-3 rounded-xl border text-xs font-bold transition-all text-left flex items-center gap-2 cursor-pointer ${
+                        onClick={() => {
+                          setEditPlan('free');
+                          setEditQuotaLimit(FREE_MONTHLY_QUOTA);
+                        }}
+                        className={`p-2.5 rounded-xl border text-xs font-bold transition-all text-left flex flex-col gap-1 cursor-pointer ${
                           editPlan === 'free'
                             ? 'bg-purple-50 border-purple-400 text-purple-900 ring-2 ring-purple-400/20'
                             : 'border-slate-200 text-slate-600 hover:bg-slate-50'
@@ -1411,15 +1450,37 @@ export const AdminArchiveModal: React.FC<AdminArchiveModalProps> = ({
                       >
                         <User className="w-4 h-4 text-purple-600" />
                         <div>
-                          <p>Free Tier</p>
-                          <p className="text-[10px] text-slate-400 font-normal">Monthly quota</p>
+                          <p>Free</p>
+                          <p className="text-[10px] text-slate-400 font-normal">{FREE_MONTHLY_QUOTA}/mo</p>
                         </div>
                       </button>
 
                       <button
                         type="button"
-                        onClick={() => setEditPlan('unlimited')}
-                        className={`p-3 rounded-xl border text-xs font-bold transition-all text-left flex items-center gap-2 cursor-pointer ${
+                        onClick={() => {
+                          setEditPlan('teacher');
+                          setEditQuotaLimit(TEACHER_MONTHLY_QUOTA);
+                        }}
+                        className={`p-2.5 rounded-xl border text-xs font-bold transition-all text-left flex flex-col gap-1 cursor-pointer ${
+                          editPlan === 'teacher'
+                            ? 'bg-indigo-50 border-indigo-400 text-indigo-900 ring-2 ring-indigo-400/20'
+                            : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                        }`}
+                      >
+                        <Sparkles className="w-4 h-4 text-indigo-600" />
+                        <div>
+                          <p>The Teacher</p>
+                          <p className="text-[10px] text-slate-400 font-normal">{TEACHER_MONTHLY_PRICE} • {TEACHER_MONTHLY_QUOTA}/mo</p>
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditPlan('unlimited');
+                          setEditQuotaLimit(999999);
+                        }}
+                        className={`p-2.5 rounded-xl border text-xs font-bold transition-all text-left flex flex-col gap-1 cursor-pointer ${
                           editPlan === 'unlimited'
                             ? 'bg-amber-50 border-amber-400 text-amber-900 ring-2 ring-amber-400/20'
                             : 'border-slate-200 text-slate-600 hover:bg-slate-50'
@@ -1428,7 +1489,7 @@ export const AdminArchiveModal: React.FC<AdminArchiveModalProps> = ({
                         <Crown className="w-4 h-4 text-amber-600" />
                         <div>
                           <p>Unlimited</p>
-                          <p className="text-[10px] text-slate-400 font-normal">No monthly limits</p>
+                          <p className="text-[10px] text-slate-400 font-normal">{PRO_MONTHLY_PRICE}/mo</p>
                         </div>
                       </button>
                     </div>
@@ -1437,18 +1498,20 @@ export const AdminArchiveModal: React.FC<AdminArchiveModalProps> = ({
                   {/* Quota Limit */}
                   <div>
                     <label className="block text-xs font-bold text-slate-700 mb-1">
-                      Monthly Quota Limit (Free Tier)
+                      Monthly Quota Limit
                     </label>
                     <input
                       type="number"
                       min={1}
-                      max={1000}
+                      max={999999}
                       value={editQuotaLimit}
                       onChange={(e) => setEditQuotaLimit(Number(e.target.value))}
                       disabled={editPlan === 'unlimited'}
                       className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-purple-500 disabled:opacity-50"
                     />
-                    <p className="text-[10px] text-slate-400 mt-1">Default is 30 problems / month.</p>
+                    <p className="text-[10px] text-slate-400 mt-1">
+                      Defaults: Free = {FREE_MONTHLY_QUOTA}/mo, The Teacher = {TEACHER_MONTHLY_QUOTA}/mo.
+                    </p>
                   </div>
 
                   {/* Reset / Modify Usage */}

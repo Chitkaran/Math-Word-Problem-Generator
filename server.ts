@@ -1,7 +1,126 @@
-import express from "express";
+import express, { Request, Response, NextFunction } from "express";
+import fs from "fs";
 import path from "path";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
+import Stripe from "stripe";
+import { initializeApp, getApps, getApp } from "firebase-admin/app";
+import { getAuth as getAdminAuth } from "firebase-admin/auth";
+
+interface AuthenticatedRequest extends Request {
+  authUser?: {
+    uid: string;
+    email: string | null;
+  };
+}
+
+type PaidPlanId = "teacher" | "unlimited";
+
+interface PaidPlanConfig {
+  id: PaidPlanId;
+  name: string;
+  description: string;
+  unitAmountCad: number;
+  quotaLimit: number;
+  envPriceIdKey: string;
+}
+
+const PAID_PLANS: Record<PaidPlanId, PaidPlanConfig> = {
+  teacher: {
+    id: "teacher",
+    name: "The Teacher Plan — Math Word Problem Generator",
+    description: "60 Generations every month, low monthly quota restriction, very fast streaming generation speed, and unlimited cloud worksheet storage.",
+    unitAmountCad: 999, // C$9.99/month
+    quotaLimit: 60,
+    envPriceIdKey: "STRIPE_TEACHER_PRICE_ID",
+  },
+  unlimited: {
+    id: "unlimited",
+    name: "Unlimited Pro — Math Word Problem Generator",
+    description: "Unlimited math word problem generations every month with priority streaming and unlimited cloud worksheet storage.",
+    unitAmountCad: 1999, // C$19.99/month
+    quotaLimit: 999999,
+    envPriceIdKey: "STRIPE_PRO_PRICE_ID",
+  },
+};
+
+function getFirebaseProjectId(): string | null {
+  try {
+    const cfgPath = path.join(process.cwd(), "firebase-applet-config.json");
+    if (!fs.existsSync(cfgPath)) return null;
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    if (!cfg?.projectId || cfg.projectId === "remixed-project-id") return null;
+    return String(cfg.projectId);
+  } catch {
+    return null;
+  }
+}
+
+function getVerifiedAdminAuth() {
+  const projectId = getFirebaseProjectId();
+  if (!projectId) {
+    throw new Error("Firebase project is not configured.");
+  }
+  const adminApp = getApps().length ? getApp() : initializeApp({ projectId });
+  return getAdminAuth(adminApp);
+}
+
+function getStripeClient(): Stripe | null {
+  const secretKey = process.env.STRIPE_SECRET_KEY?.trim();
+  if (!secretKey) return null;
+  return new Stripe(secretKey);
+}
+
+function getTrustedBaseUrl(req: Request): string {
+  const envAppUrl = process.env.APP_URL?.trim();
+  if (envAppUrl) {
+    try {
+      const parsed = new URL(envAppUrl);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.origin;
+      }
+    } catch {
+      // fall back to request host
+    }
+  }
+
+  const rawProto = (req.headers["x-forwarded-proto"] as string | undefined)?.split(",")[0]?.trim().toLowerCase();
+  const protocol = rawProto === "https" || req.secure ? "https" : "http";
+  const rawHost = ((req.headers["x-forwarded-host"] as string | undefined) || req.get("host") || "").split(",")[0]?.trim();
+
+  if (!rawHost || /[^a-zA-Z0-9.:-]/.test(rawHost)) {
+    return "http://localhost:3000";
+  }
+
+  const parsed = new URL(`${protocol}://${rawHost}`);
+  return parsed.origin;
+}
+
+async function requireFirebaseAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    res.status(401).json({ error: "Missing or invalid authorization token." });
+    return;
+  }
+
+  const idToken = authHeader.slice("Bearer ".length).trim();
+  if (!idToken) {
+    res.status(401).json({ error: "Missing authorization token." });
+    return;
+  }
+
+  try {
+    const decoded = await getVerifiedAdminAuth().verifyIdToken(idToken);
+    req.authUser = {
+      uid: decoded.uid,
+      email: decoded.email || null,
+    };
+    next();
+  } catch (err: any) {
+    console.error("Firebase ID token verification failed:", err?.message || err);
+    res.status(401).json({ error: "Authentication failed. Please sign in again." });
+  }
+}
 
 // Schema for structured word problems output
 const problemDetailSchema = {
@@ -56,12 +175,238 @@ async function startServer() {
   const app = express();
   const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
+  app.set("trust proxy", 1);
+
   // Basic middleware
   app.use(express.json());
 
   // Health check endpoint
   app.get("/api/health", (req, res) => {
     res.json({ status: "ok", timestamp: new Date().toISOString() });
+  });
+
+  // Create Stripe Checkout Session based on user-selected plan ('teacher' C$9.99/mo or 'unlimited' C$19.99/mo)
+  app.post("/api/stripe/create-checkout-session", requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const stripe = getStripeClient();
+    if (!stripe) {
+      res.status(503).json({
+        error: "Stripe checkout is not configured yet. Please add STRIPE_SECRET_KEY to your server environment variables.",
+      });
+      return;
+    }
+
+    const rawPlanId = req.body?.planId;
+    if (rawPlanId !== "teacher" && rawPlanId !== "unlimited") {
+      res.status(400).json({ error: "Please select a valid plan ('teacher' or 'unlimited')." });
+      return;
+    }
+
+    const planConfig = PAID_PLANS[rawPlanId as PaidPlanId];
+    const authUser = req.authUser!;
+
+    try {
+      const baseUrl = getTrustedBaseUrl(req);
+      const envPriceId =
+        process.env[planConfig.envPriceIdKey]?.trim() ||
+        (planConfig.id === "unlimited" ? process.env.STRIPE_PRICE_ID?.trim() : undefined);
+
+      const lineItems: Stripe.Checkout.SessionCreateParams.LineItem[] = envPriceId
+        ? [{ price: envPriceId, quantity: 1 }]
+        : [
+            {
+              price_data: {
+                currency: "cad",
+                product_data: {
+                  name: planConfig.name,
+                  description: planConfig.description,
+                },
+                unit_amount: planConfig.unitAmountCad,
+                recurring: {
+                  interval: "month",
+                },
+              },
+              quantity: 1,
+            },
+          ];
+
+      const session = await stripe.checkout.sessions.create({
+        mode: "subscription",
+        line_items: lineItems,
+        customer_email: authUser.email || undefined,
+        client_reference_id: authUser.uid,
+        metadata: {
+          firebaseUid: authUser.uid,
+          firebaseEmail: authUser.email || "",
+          selectedPlan: planConfig.id,
+          quotaLimit: String(planConfig.quotaLimit),
+        },
+        subscription_data: {
+          metadata: {
+            firebaseUid: authUser.uid,
+            firebaseEmail: authUser.email || "",
+            selectedPlan: planConfig.id,
+            quotaLimit: String(planConfig.quotaLimit),
+          },
+        },
+        allow_promotion_codes: true,
+        success_url: `${baseUrl}/?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${baseUrl}/?checkout=cancel`,
+      });
+
+      if (!session.url) {
+        res.status(500).json({ error: "Stripe did not return a checkout URL." });
+        return;
+      }
+
+      res.json({ url: session.url, sessionId: session.id, planId: planConfig.id });
+    } catch (error: any) {
+      console.error("Error creating Stripe checkout session:", error);
+      res.status(500).json({
+        error: error?.message || "Failed to start Stripe checkout. Please try again.",
+      });
+    }
+  });
+
+  // Verify Stripe Checkout Session when user returns from Stripe
+  app.post("/api/stripe/verify-checkout-session", requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const stripe = getStripeClient();
+    if (!stripe) {
+      res.status(503).json({
+        error: "Stripe is not configured on the server.",
+      });
+      return;
+    }
+
+    const authUser = req.authUser!;
+    const rawSessionId = req.body?.sessionId;
+    if (typeof rawSessionId !== "string" || !/^cs_[a-zA-Z0-9_]+$/.test(rawSessionId) || rawSessionId.length > 200) {
+      res.status(400).json({ error: "Invalid Stripe checkout session ID." });
+      return;
+    }
+
+    try {
+      const session = await stripe.checkout.sessions.retrieve(rawSessionId, {
+        expand: ["subscription"],
+      });
+
+      const ownerUid = session.client_reference_id || session.metadata?.firebaseUid;
+      if (!ownerUid || ownerUid !== authUser.uid) {
+        res.status(403).json({ error: "This payment session does not belong to the signed-in account." });
+        return;
+      }
+
+      const isPaid =
+        session.status === "complete" &&
+        (session.payment_status === "paid" || session.payment_status === "no_payment_required");
+
+      if (!isPaid) {
+        res.status(402).json({ error: "Stripe payment has not been completed yet." });
+        return;
+      }
+
+      const metaPlan = session.metadata?.selectedPlan;
+      let resolvedPlan: PaidPlanConfig;
+      if (metaPlan === "teacher" || metaPlan === "unlimited") {
+        resolvedPlan = PAID_PLANS[metaPlan];
+      } else if (session.amount_total === PAID_PLANS.teacher.unitAmountCad) {
+        resolvedPlan = PAID_PLANS.teacher;
+      } else {
+        resolvedPlan = PAID_PLANS.unlimited;
+      }
+
+      const customerId =
+        typeof session.customer === "string"
+          ? session.customer
+          : session.customer?.id || undefined;
+      const subscriptionObj =
+        typeof session.subscription === "object" && session.subscription !== null
+          ? session.subscription
+          : null;
+      const subscriptionId =
+        typeof session.subscription === "string"
+          ? session.subscription
+          : subscriptionObj?.id || undefined;
+      const subscriptionStatus = subscriptionObj?.status || "active";
+
+      res.json({
+        verified: true,
+        plan: resolvedPlan.id,
+        quotaLimit: resolvedPlan.quotaLimit,
+        sessionId: session.id,
+        customerId,
+        subscriptionId,
+        subscriptionStatus,
+      });
+    } catch (error: any) {
+      console.error("Error verifying Stripe checkout session:", error);
+      res.status(500).json({
+        error: error?.message || "Failed to verify Stripe payment session.",
+      });
+    }
+  });
+
+  // Create Stripe Customer Billing Portal Session for managing/cancelling subscription
+  app.post("/api/stripe/create-portal-session", requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const stripe = getStripeClient();
+    if (!stripe) {
+      res.status(503).json({
+        error: "Stripe is not configured on the server.",
+      });
+      return;
+    }
+
+    const authUser = req.authUser!;
+    const rawCustomerId = req.body?.customerId;
+
+    try {
+      let verifiedCustomerId: string | null = null;
+
+      if (typeof rawCustomerId === "string" && /^cus_[a-zA-Z0-9]+$/.test(rawCustomerId)) {
+        const retrieved = await stripe.customers.retrieve(rawCustomerId);
+        if (!("deleted" in retrieved && retrieved.deleted === true)) {
+          const customer = retrieved as Stripe.Customer;
+          const matchesUid = customer.metadata?.firebaseUid === authUser.uid;
+          const matchesEmail =
+            Boolean(authUser.email) &&
+            Boolean(customer.email) &&
+            customer.email!.toLowerCase() === authUser.email!.toLowerCase();
+          if (matchesUid || matchesEmail) {
+            verifiedCustomerId = customer.id;
+          }
+        }
+      }
+
+      if (!verifiedCustomerId && authUser.email) {
+        const customers = await stripe.customers.list({
+          email: authUser.email,
+          limit: 5,
+        });
+        const match = customers.data.find(
+          (c) => c.metadata?.firebaseUid === authUser.uid || c.email?.toLowerCase() === authUser.email?.toLowerCase()
+        );
+        if (match) {
+          verifiedCustomerId = match.id;
+        }
+      }
+
+      if (!verifiedCustomerId) {
+        res.status(404).json({ error: "No Stripe billing customer record found for this account." });
+        return;
+      }
+
+      const baseUrl = getTrustedBaseUrl(req);
+      const portalSession = await stripe.billingPortal.sessions.create({
+        customer: verifiedCustomerId,
+        return_url: `${baseUrl}/?portal=returned`,
+      });
+
+      res.json({ url: portalSession.url });
+    } catch (error: any) {
+      console.error("Error creating Stripe billing portal session:", error);
+      res.status(500).json({
+        error: error?.message || "Failed to open Stripe billing portal.",
+      });
+    }
   });
 
   // Server-side Gemini API Word Problem Generator

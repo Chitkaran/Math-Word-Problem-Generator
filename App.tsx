@@ -12,7 +12,19 @@ import { GeneratingPopupModal } from './components/GeneratingPopupModal';
 import type { FormState, GeneratedProblem, UserProfile, RenderSettings } from './types';
 import { generateWordProblemsStream } from './services/geminiService';
 import { printWorksheetDocument } from './services/printService';
-import { DEFAULT_FORM_STATE } from './constants';
+import {
+  createStripeCheckoutSession,
+  verifyStripeCheckoutSession,
+  createStripePortalSession,
+  type PaidPlanId,
+} from './services/stripeService';
+import {
+  DEFAULT_FORM_STATE,
+  FREE_MONTHLY_QUOTA,
+  TEACHER_MONTHLY_QUOTA,
+  TEACHER_MONTHLY_PRICE,
+  PRO_MONTHLY_PRICE,
+} from './constants';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
 import { collection, query, orderBy, onSnapshot, addDoc, doc, getDoc, deleteDoc, setDoc } from 'firebase/firestore';
@@ -52,12 +64,21 @@ export default function App() {
   const [showSignInModal, setShowSignInModal] = useState(false);
   const [isAdminArchiveOpen, setIsAdminArchiveOpen] = useState(false);
   const [isUserAreaOpen, setIsUserAreaOpen] = useState(false);
+  const [userAreaInitialTab, setUserAreaInitialTab] = useState<'quota' | 'history' | 'upgrade'>('quota');
+  const [checkoutStatus, setCheckoutStatus] = useState<'idle' | 'verifying' | 'success' | 'cancelled' | 'error'>('idle');
+  const [checkoutMessage, setCheckoutMessage] = useState<string | null>(null);
   const [isSuccessModalOpen, setIsSuccessModalOpen] = useState(false);
+  const verifiedSessionsRef = React.useRef<Set<string>>(new Set());
+
+  const openUserAreaTab = (tab: 'quota' | 'history' | 'upgrade' = 'quota') => {
+    setUserAreaInitialTab(tab);
+    setIsUserAreaOpen(true);
+  };
 
   const handleSelectTab = (tab: 'home' | 'saved' | 'history' | 'help') => {
     setSidebarTab(tab);
     if (tab === 'saved' || tab === 'history') {
-      setIsUserAreaOpen(true);
+      openUserAreaTab('history');
     } else if (tab === 'help') {
       setIsHelpModalOpen(true);
     }
@@ -97,7 +118,7 @@ export default function App() {
     return () => unsubscribe();
   }, [user]);
 
-  // User Profile & Monthly Quota Sync (30 free generations / month)
+  // User Profile & Monthly Quota Sync (3 free generations / month)
   useEffect(() => {
     if (!user) return;
 
@@ -107,19 +128,23 @@ export default function App() {
     const unsubscribe = onSnapshot(userDocRef, async (docSnap) => {
       if (docSnap.exists()) {
         const data = docSnap.data() as UserProfile;
-        // Check if calendar month rolled over -> auto-reset monthly count
-        if (data.currentMonth !== currentMonthStr) {
-          const resetProfile: UserProfile = {
+        const needsFreeQuotaMigration =
+          data.plan === 'free' && (data.quotaLimit === undefined || data.quotaLimit === 30);
+
+        // Check if calendar month rolled over -> auto-reset monthly count, or migrate legacy default 30 -> 3
+        if (data.currentMonth !== currentMonthStr || needsFreeQuotaMigration) {
+          const updatedProfile: UserProfile = {
             ...data,
-            generationsUsedThisMonth: 0,
+            quotaLimit: needsFreeQuotaMigration ? FREE_MONTHLY_QUOTA : (data.quotaLimit ?? FREE_MONTHLY_QUOTA),
+            generationsUsedThisMonth: data.currentMonth !== currentMonthStr ? 0 : (data.generationsUsedThisMonth ?? 0),
             currentMonth: currentMonthStr,
             updatedAt: new Date().toISOString()
           };
           try {
-            await setDoc(userDocRef, resetProfile, { merge: true });
-            setUserProfile(resetProfile);
+            await setDoc(userDocRef, updatedProfile, { merge: true });
+            setUserProfile(updatedProfile);
           } catch (err) {
-            console.error('Failed to reset monthly quota:', err);
+            console.error('Failed to sync monthly quota:', err);
           }
         } else {
           setUserProfile(data);
@@ -131,7 +156,7 @@ export default function App() {
           email: user.email || user.providerData[0]?.email || 'teacher@domain.com',
           displayName: user.displayName || 'Teacher',
           plan: 'free',
-          quotaLimit: 30,
+          quotaLimit: FREE_MONTHLY_QUOTA,
           generationsUsedThisMonth: 0,
           currentMonth: currentMonthStr,
           updatedAt: new Date().toISOString()
@@ -172,29 +197,125 @@ export default function App() {
     return () => unsubscribe();
   }, [user]);
 
-  // Plan Upgrade / Toggle Handler
-  const handleUpgradePlan = async (plan: 'free' | 'unlimited') => {
-    if (!user) return;
-    try {
-      const now = new Date().toISOString();
-      const currentMonthStr = now.slice(0, 7);
-      const userDocRef = doc(db, 'users', user.uid);
-      
-      const updatedProfile = {
-        userId: user.uid,
-        email: user.email || user.providerData[0]?.email || 'teacher@domain.com',
-        displayName: user.displayName || 'Teacher',
-        plan,
-        quotaLimit: plan === 'unlimited' ? 999999 : 30,
-        generationsUsedThisMonth: userProfile?.generationsUsedThisMonth ?? 0,
-        currentMonth: userProfile?.currentMonth || currentMonthStr,
-        updatedAt: now
-      };
-      await setDoc(userDocRef, updatedProfile, { merge: true });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}`);
-      throw err;
+  // Handle return from Stripe Checkout (?checkout=success&session_id=... or ?checkout=cancel)
+  useEffect(() => {
+    if (isAuthChecking) return;
+
+    const params = new URLSearchParams(window.location.search);
+    const checkoutParam = params.get('checkout');
+    const sessionIdParam = params.get('session_id');
+    const portalParam = params.get('portal');
+
+    if (portalParam === 'returned') {
+      window.history.replaceState({}, document.title, window.location.pathname);
+      openUserAreaTab('upgrade');
+      return;
     }
+
+    if (checkoutParam === 'cancel') {
+      window.history.replaceState({}, document.title, window.location.pathname);
+      setCheckoutStatus('cancelled');
+      setCheckoutMessage('Stripe checkout was cancelled. No charge was made.');
+      openUserAreaTab('upgrade');
+      return;
+    }
+
+    if (checkoutParam === 'success' && sessionIdParam) {
+      if (!user) {
+        setShowSignInModal(true);
+        return;
+      }
+
+      if (verifiedSessionsRef.current.has(sessionIdParam)) {
+        return;
+      }
+      verifiedSessionsRef.current.add(sessionIdParam);
+
+      const verifyAndUpgrade = async () => {
+        setCheckoutStatus('verifying');
+        setCheckoutMessage('Verifying your Stripe payment and activating your upgraded plan...');
+        openUserAreaTab('upgrade');
+
+        try {
+          const verified = await verifyStripeCheckoutSession(user, sessionIdParam);
+          const now = new Date().toISOString();
+          const currentMonthStr = now.slice(0, 7);
+          const userDocRef = doc(db, 'users', user.uid);
+          const existingSnap = await getDoc(userDocRef);
+          const existingData = existingSnap.exists() ? (existingSnap.data() as Partial<UserProfile>) : {};
+
+          const upgradedProfile: Record<string, unknown> = {
+            userId: user.uid,
+            email: user.email || user.providerData[0]?.email || existingData.email || 'teacher@domain.com',
+            displayName: user.displayName || existingData.displayName || 'Teacher',
+            plan: verified.plan,
+            quotaLimit: verified.quotaLimit,
+            generationsUsedThisMonth: existingData.generationsUsedThisMonth ?? 0,
+            currentMonth: existingData.currentMonth || currentMonthStr,
+            stripeSessionId: verified.sessionId,
+            subscriptionStatus: verified.subscriptionStatus || 'active',
+            updatedAt: now,
+          };
+
+          if (verified.customerId) {
+            upgradedProfile.stripeCustomerId = verified.customerId;
+          }
+          if (verified.subscriptionId) {
+            upgradedProfile.stripeSubscriptionId = verified.subscriptionId;
+          }
+
+          await setDoc(userDocRef, upgradedProfile, { merge: true });
+          setCheckoutStatus('success');
+          if (verified.plan === 'teacher') {
+            setCheckoutMessage(
+              `Payment verified! Your account is now upgraded to The Teacher plan (${TEACHER_MONTHLY_QUOTA} generations/month — ${TEACHER_MONTHLY_PRICE}/month).`
+            );
+          } else {
+            setCheckoutMessage(
+              `Payment verified! Your account is now upgraded to Unlimited Pro (${PRO_MONTHLY_PRICE}/month).`
+            );
+          }
+        } catch (err: any) {
+          console.error('Stripe payment verification failed:', err);
+          setCheckoutStatus('error');
+          setCheckoutMessage(err?.message || 'Could not verify Stripe payment. Please contact support if you were charged.');
+        } finally {
+          window.history.replaceState({}, document.title, window.location.pathname);
+        }
+      };
+
+      verifyAndUpgrade();
+    }
+  }, [user, isAuthChecking]);
+
+  // Start Stripe Checkout (redirects top-level window or returns URL for iframe launch link)
+  const handleStartStripeCheckout = async (planId: PaidPlanId): Promise<{ url: string; inIframe: boolean }> => {
+    if (!user) {
+      setShowSignInModal(true);
+      throw new Error('Please sign in first to upgrade.');
+    }
+
+    const { url } = await createStripeCheckoutSession(user, planId);
+    const inIframe = window.self !== window.top;
+    if (!inIframe) {
+      window.location.assign(url);
+    }
+    return { url, inIframe };
+  };
+
+  // Open Stripe Customer Billing Portal
+  const handleOpenStripePortal = async (): Promise<{ url: string; inIframe: boolean }> => {
+    if (!user) {
+      setShowSignInModal(true);
+      throw new Error('Please sign in first.');
+    }
+
+    const { url } = await createStripePortalSession(user, userProfile?.stripeCustomerId);
+    const inIframe = window.self !== window.top;
+    if (!inIframe) {
+      window.location.assign(url);
+    }
+    return { url, inIframe };
   };
 
   // Save to teacher's personal workspace (shows up in User Area)
@@ -297,14 +418,14 @@ export default function App() {
       return;
     }
 
-    // Check teacher quota (30 free generations each month)
+    // Check teacher quota (3 free generations each month)
     const isUnlimited = userProfile?.plan === 'unlimited';
-    const quotaLimit = userProfile?.quotaLimit ?? 30;
+    const quotaLimit = userProfile?.quotaLimit ?? FREE_MONTHLY_QUOTA;
     const usedThisMonth = userProfile?.generationsUsedThisMonth ?? 0;
 
     if (!isUnlimited && usedThisMonth >= quotaLimit) {
-      setError('You have reached your monthly free limit of 30 generations. Upgrade to Unlimited for unrestricted access.');
-      setIsUserAreaOpen(true);
+      setError(`You have reached your monthly limit of ${quotaLimit} generations. Upgrade to The Teacher (${TEACHER_MONTHLY_PRICE}/mo) or Unlimited Pro (${PRO_MONTHLY_PRICE}/mo) for more generations.`);
+      openUserAreaTab('upgrade');
       return;
     }
 
@@ -382,7 +503,7 @@ export default function App() {
           email: user.email || user.providerData[0]?.email || 'teacher@domain.com',
           displayName: user.displayName || 'Teacher',
           plan: userProfile?.plan || 'free',
-          quotaLimit: userProfile?.quotaLimit ?? 30,
+          quotaLimit: userProfile?.quotaLimit ?? FREE_MONTHLY_QUOTA,
           generationsUsedThisMonth: newUsed,
           currentMonth: userProfile?.currentMonth || currentMonthStr,
           lastGeneratedAt: now,
@@ -462,7 +583,8 @@ export default function App() {
           user={user}
           onOpenSignIn={() => setShowSignInModal(true)}
           userProfile={userProfile}
-          onOpenUserArea={() => setIsUserAreaOpen(true)}
+          onOpenUserArea={() => openUserAreaTab('quota')}
+          onOpenUpgrade={() => openUserAreaTab('upgrade')}
           isAdmin={isAdmin}
           onOpenAdminArchive={() => setIsAdminArchiveOpen(true)}
         />
@@ -496,7 +618,7 @@ export default function App() {
                   onGenerate={handleGenerate}
                   isLoading={isLoading}
                   userProfile={userProfile}
-                  onOpenUserArea={() => setIsUserAreaOpen(true)}
+                  onOpenUserArea={() => openUserAreaTab('quota')}
                 />
               </div>
 
@@ -587,15 +709,25 @@ export default function App() {
           />
         )}
 
-        {/* 6. TEACHER USER AREA MODAL (My past generations, free quota tracking, and upgrade) */}
+        {/* 6. TEACHER USER AREA MODAL (My past generations, free quota tracking, and Stripe upgrade) */}
         <UserAreaModal
           isOpen={isUserAreaOpen}
-          onClose={() => setIsUserAreaOpen(false)}
+          onClose={() => {
+            setIsUserAreaOpen(false);
+            if (checkoutStatus === 'success' || checkoutStatus === 'cancelled' || checkoutStatus === 'error') {
+              setCheckoutStatus('idle');
+              setCheckoutMessage(null);
+            }
+          }}
+          initialTab={userAreaInitialTab}
           userProfile={userProfile}
           history={history}
           onLoadWorksheet={handleLoadWorksheet}
           onDeleteWorksheet={handleDeleteWorksheet}
-          onUpgradePlan={handleUpgradePlan}
+          onStartStripeCheckout={handleStartStripeCheckout}
+          onOpenStripePortal={handleOpenStripePortal}
+          checkoutStatus={checkoutStatus}
+          checkoutMessage={checkoutMessage}
         />
 
         {/* 7. GENERATION PROGRESS MODAL POPUP (Shows circular dial, progress bar & math trivia without scrolling) */}
@@ -613,7 +745,7 @@ export default function App() {
           onGenerateAgain={handleGenerateAgain}
           content={generatedContent}
           formState={formState}
-          onOpenUserArea={() => setIsUserAreaOpen(true)}
+          onOpenUserArea={() => openUserAreaTab('quota')}
         />
       </div>
 

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   X, 
   Crown, 
@@ -17,44 +17,83 @@ import {
   AlertCircle,
   ArrowUpRight,
   ShieldCheck,
-  Printer
+  Printer,
+  CreditCard,
+  Loader2
 } from 'lucide-react';
 import type { UserProfile, SavedWorksheet, GeneratedProblem } from '../types';
+import { FREE_MONTHLY_QUOTA, TEACHER_MONTHLY_QUOTA, TEACHER_MONTHLY_PRICE, PRO_MONTHLY_PRICE } from '../constants';
+import type { PaidPlanId } from '../services/stripeService';
 import { motion, AnimatePresence } from 'motion/react';
 
 interface UserAreaModalProps {
   isOpen: boolean;
   onClose: () => void;
+  initialTab?: 'quota' | 'history' | 'upgrade';
   userProfile: UserProfile | null;
   history: SavedWorksheet[];
   onLoadWorksheet: (id: string) => void;
   onDeleteWorksheet: (id: string) => void;
-  onUpgradePlan: (plan: 'free' | 'unlimited') => Promise<void>;
+  onStartStripeCheckout: (planId: PaidPlanId) => Promise<{ url: string; inIframe: boolean }>;
+  onOpenStripePortal?: () => Promise<{ url: string; inIframe: boolean }>;
+  checkoutStatus?: 'idle' | 'verifying' | 'success' | 'cancelled' | 'error';
+  checkoutMessage?: string | null;
   onDirectLoadWorksheet?: (worksheet: GeneratedProblem, concept: string, grade: string, count: number) => void;
+}
+
+function isTrustedStripeUrl(url: string | null): url is string {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' && (parsed.hostname === 'checkout.stripe.com' || parsed.hostname === 'billing.stripe.com');
+  } catch {
+    return false;
+  }
 }
 
 export const UserAreaModal: React.FC<UserAreaModalProps> = ({
   isOpen,
   onClose,
+  initialTab = 'quota',
   userProfile,
   history,
   onLoadWorksheet,
   onDeleteWorksheet,
-  onUpgradePlan,
+  onStartStripeCheckout,
+  onOpenStripePortal,
+  checkoutStatus = 'idle',
+  checkoutMessage = null,
   onDirectLoadWorksheet
 }) => {
-  const [activeTab, setActiveTab] = useState<'quota' | 'history' | 'upgrade'>('quota');
+  const [activeTab, setActiveTab] = useState<'quota' | 'history' | 'upgrade'>(initialTab);
   const [searchTerm, setSearchTerm] = useState('');
   const [gradeFilter, setGradeFilter] = useState('all');
   const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [isUpdatingPlan, setIsUpdatingPlan] = useState(false);
-  const [upgradeSuccess, setUpgradeSuccess] = useState(false);
+  const [checkoutLoadingPlan, setCheckoutLoadingPlan] = useState<PaidPlanId | null>(null);
+  const [isOpeningPortal, setIsOpeningPortal] = useState(false);
+  const [stripeError, setStripeError] = useState<string | null>(null);
+  const [pendingStripeUrl, setPendingStripeUrl] = useState<string | null>(null);
+  const [pendingPortalUrl, setPendingPortalUrl] = useState<string | null>(null);
   const [previewWorksheet, setPreviewWorksheet] = useState<SavedWorksheet | null>(null);
+  const contentScrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setActiveTab(initialTab);
+      setStripeError(null);
+      setPendingStripeUrl(null);
+      setPendingPortalUrl(null);
+      setCheckoutLoadingPlan(null);
+    }
+  }, [isOpen, initialTab]);
 
   if (!isOpen) return null;
 
-  const isUnlimited = userProfile?.plan === 'unlimited';
-  const quotaLimit = userProfile?.quotaLimit ?? 30;
+  const plan = userProfile?.plan || 'free';
+  const isUnlimited = plan === 'unlimited';
+  const isTeacherPlan = plan === 'teacher';
+  const isFreePlan = !isUnlimited && !isTeacherPlan;
+  const quotaLimit = userProfile?.quotaLimit ?? (isTeacherPlan ? TEACHER_MONTHLY_QUOTA : FREE_MONTHLY_QUOTA);
   const used = userProfile?.generationsUsedThisMonth ?? 0;
   const remaining = isUnlimited ? Infinity : Math.max(0, quotaLimit - used);
   const percentUsed = isUnlimited ? 100 : Math.min(100, Math.round((used / quotaLimit) * 100));
@@ -66,18 +105,53 @@ export const UserAreaModal: React.FC<UserAreaModalProps> = ({
     return nextMonth.toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' });
   };
 
-  const handleTogglePlan = async (targetPlan: 'free' | 'unlimited') => {
-    setIsUpdatingPlan(true);
+  const launchExternalStripeUrl = (url: string) => {
+    const link = document.createElement('a');
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  };
+
+  const handleStripeUpgrade = async (planId: PaidPlanId) => {
+    setCheckoutLoadingPlan(planId);
+    setStripeError(null);
+    setPendingStripeUrl(null);
     try {
-      await onUpgradePlan(targetPlan);
-      if (targetPlan === 'unlimited') {
-        setUpgradeSuccess(true);
-        setTimeout(() => setUpgradeSuccess(false), 4000);
+      const { url, inIframe } = await onStartStripeCheckout(planId);
+      if (inIframe && isTrustedStripeUrl(url)) {
+        setPendingStripeUrl(url);
+        launchExternalStripeUrl(url);
+        contentScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
       }
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setStripeError(err?.message || 'Unable to start Stripe checkout. Please try again.');
+      contentScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
     } finally {
-      setIsUpdatingPlan(false);
+      setCheckoutLoadingPlan(null);
+    }
+  };
+
+  const handleManageBilling = async () => {
+    if (!onOpenStripePortal) return;
+    setIsOpeningPortal(true);
+    setStripeError(null);
+    setPendingPortalUrl(null);
+    try {
+      const { url, inIframe } = await onOpenStripePortal();
+      if (inIframe && isTrustedStripeUrl(url)) {
+        setPendingPortalUrl(url);
+        launchExternalStripeUrl(url);
+        contentScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    } catch (err: any) {
+      setStripeError(err?.message || 'Unable to open Stripe billing portal.');
+      contentScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+    } finally {
+      setIsOpeningPortal(false);
     }
   };
 
@@ -110,12 +184,19 @@ export const UserAreaModal: React.FC<UserAreaModalProps> = ({
                 <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-black uppercase tracking-wider flex items-center gap-1 ${
                   isUnlimited 
                     ? 'bg-amber-400 text-slate-950 shadow-sm shadow-amber-500/20' 
+                    : isTeacherPlan
+                    ? 'bg-indigo-400 text-slate-950 shadow-sm shadow-indigo-500/20'
                     : 'bg-purple-500/30 text-purple-200 border border-purple-400/30'
                 }`}>
                   {isUnlimited ? (
                     <>
                       <Crown className="h-3 w-3 fill-slate-950" />
                       Unlimited Pro
+                    </>
+                  ) : isTeacherPlan ? (
+                    <>
+                      <Sparkles className="h-3 w-3" />
+                      The Teacher ({remaining} left)
                     </>
                   ) : (
                     <>Free Tier ({remaining} left)</>
@@ -149,7 +230,7 @@ export const UserAreaModal: React.FC<UserAreaModalProps> = ({
             <Zap className="h-4 w-4 text-purple-600" />
             <span>My Quota</span>
             <span className="ml-1 px-2 py-0.5 rounded-full text-[10px] bg-slate-100 text-slate-600 font-extrabold">
-              {isUnlimited ? '∞' : `${remaining}/30`}
+              {isUnlimited ? '∞' : `${remaining}/${quotaLimit}`}
             </span>
           </button>
 
@@ -177,17 +258,17 @@ export const UserAreaModal: React.FC<UserAreaModalProps> = ({
             }`}
           >
             <Crown className="h-4 w-4 text-amber-500" />
-            <span>{isUnlimited ? 'Plan Status' : 'Upgrade to Unlimited'}</span>
+            <span>{isUnlimited ? 'Plan Status' : 'Upgrade Plan'}</span>
             {!isUnlimited && (
-              <span className="px-1.5 py-0.5 rounded-full text-[9px] bg-amber-400 text-slate-950 font-black uppercase">
-                Pro
+              <span className="px-2 py-0.5 rounded-full text-[9px] bg-amber-400 text-slate-950 font-black">
+                From {TEACHER_MONTHLY_PRICE}/mo
               </span>
             )}
           </button>
         </div>
 
         {/* Tab Content Panels */}
-        <div className="flex-1 overflow-y-auto p-6 bg-slate-50/60">
+        <div ref={contentScrollRef} className="flex-1 overflow-y-auto p-6 bg-slate-50/60">
           
           {/* TAB 1: QUOTA OVERVIEW */}
           {activeTab === 'quota' && (
@@ -211,8 +292,10 @@ export const UserAreaModal: React.FC<UserAreaModalProps> = ({
                     </h3>
                     <p className="text-xs text-slate-500 mt-1">
                       {isUnlimited 
-                        ? 'Your account has active Unlimited status with zero generation limits.'
-                        : `Every free teacher account receives 30 word problem generations per calendar month. Quota resets on ${getNextResetDate()}.`
+                        ? 'Your account has active Unlimited Pro status with zero generation limits.'
+                        : isTeacherPlan
+                        ? `Your The Teacher plan includes ${quotaLimit} word problem generations per calendar month. Quota resets on ${getNextResetDate()}.`
+                        : `Every free teacher account receives ${quotaLimit} word problem generations per calendar month. Quota resets on ${getNextResetDate()}.`
                       }
                     </p>
                   </div>
@@ -223,7 +306,11 @@ export const UserAreaModal: React.FC<UserAreaModalProps> = ({
                       className="flex items-center justify-center gap-2 px-5 py-3 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-black text-xs md:text-sm rounded-2xl shadow-md shadow-amber-500/20 transition-all hover:scale-105 active:scale-95 cursor-pointer whitespace-nowrap"
                     >
                       <Crown className="h-4 w-4 fill-slate-950" />
-                      <span>Upgrade for Unlimited</span>
+                      <span>
+                        {isTeacherPlan
+                          ? `Upgrade to Pro — ${PRO_MONTHLY_PRICE}/mo`
+                          : `Upgrade — From ${TEACHER_MONTHLY_PRICE}/mo`}
+                      </span>
                     </button>
                   )}
                 </div>
@@ -238,11 +325,11 @@ export const UserAreaModal: React.FC<UserAreaModalProps> = ({
                     <div className="h-3.5 w-full bg-slate-100 rounded-full overflow-hidden p-0.5 border border-slate-200">
                       <div 
                         className={`h-full rounded-full transition-all duration-500 ${
-                          remaining <= 5 
+                          remaining <= (isTeacherPlan ? 5 : 1)
                             ? 'bg-gradient-to-r from-amber-500 to-rose-500' 
                             : 'bg-gradient-to-r from-blue-500 via-indigo-600 to-purple-600'
                         }`}
-                        style={{ width: `${Math.max(4, percentUsed)}%` }}
+                        style={{ width: `${used === 0 ? 0 : Math.max(6, percentUsed)}%` }}
                       />
                     </div>
                     <div className="flex justify-between items-center text-[11px] text-slate-400 pt-1">
@@ -286,9 +373,15 @@ export const UserAreaModal: React.FC<UserAreaModalProps> = ({
                     <Crown className="h-4 w-4 text-amber-500" />
                     <span>Current Plan</span>
                   </div>
-                  <p className="text-2xl font-black text-slate-900 mt-2 capitalize">{userProfile?.plan || 'Free'}</p>
+                  <p className="text-2xl font-black text-slate-900 mt-2">
+                    {isUnlimited ? 'Unlimited Pro' : isTeacherPlan ? 'The Teacher' : 'Free Teacher'}
+                  </p>
                   <p className="text-[11px] text-slate-400 mt-0.5">
-                    {isUnlimited ? 'Unlimited access' : '30 free/month'}
+                    {isUnlimited
+                      ? `Unlimited access (${PRO_MONTHLY_PRICE}/month)`
+                      : isTeacherPlan
+                      ? `${quotaLimit}/month (${TEACHER_MONTHLY_PRICE}/month)`
+                      : `${quotaLimit} free/month`}
                   </p>
                 </div>
               </div>
@@ -426,31 +519,111 @@ export const UserAreaModal: React.FC<UserAreaModalProps> = ({
             </div>
           )}
 
-          {/* TAB 3: UPGRADE TO UNLIMITED */}
+          {/* TAB 3: PLANS & UPGRADE */}
           {activeTab === 'upgrade' && (
-            <div className="max-w-3xl mx-auto space-y-6">
+            <div className="max-w-5xl mx-auto space-y-6">
               
-              {upgradeSuccess && (
-                <div className="p-4 bg-emerald-50 border border-emerald-300 rounded-2xl flex items-center gap-3 text-emerald-900 shadow-sm animate-bounce">
-                  <CheckCircle2 className="h-6 w-6 text-emerald-600 flex-shrink-0" />
+              {checkoutStatus === 'verifying' && (
+                <div className="p-4 bg-indigo-50 border border-indigo-300 rounded-2xl flex items-center gap-3 text-indigo-900 shadow-sm">
+                  <Loader2 className="h-6 w-6 text-indigo-600 animate-spin flex-shrink-0" />
                   <div>
-                    <p className="font-black text-sm">Congratulations! Your account is now Unlimited Pro!</p>
-                    <p className="text-xs text-emerald-700">You can now generate unlimited curriculum-aligned word problems without monthly limits.</p>
+                    <p className="font-black text-sm">Verifying Stripe Payment...</p>
+                    <p className="text-xs text-indigo-700">{checkoutMessage || 'Confirming your subscription with Stripe and upgrading your account.'}</p>
                   </div>
                 </div>
               )}
 
-              {/* Plans Comparison */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              {checkoutStatus === 'success' && (
+                <div className="p-4 bg-emerald-50 border border-emerald-300 rounded-2xl flex items-center gap-3 text-emerald-900 shadow-sm">
+                  <CheckCircle2 className="h-6 w-6 text-emerald-600 flex-shrink-0" />
+                  <div>
+                    <p className="font-black text-sm">
+                      {isTeacherPlan
+                        ? 'Payment Confirmed — Welcome to The Teacher Plan!'
+                        : 'Payment Confirmed — Welcome to Unlimited Pro!'}
+                    </p>
+                    <p className="text-xs text-emerald-700">
+                      {checkoutMessage ||
+                        (isTeacherPlan
+                          ? `Your account now includes ${TEACHER_MONTHLY_QUOTA} word problem generations every month.`
+                          : 'You can now generate unlimited curriculum-aligned word problems without monthly limits.')}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {checkoutStatus === 'cancelled' && (
+                <div className="p-4 bg-amber-50 border border-amber-300 rounded-2xl flex items-center gap-3 text-amber-900 shadow-sm">
+                  <AlertCircle className="h-5 w-5 text-amber-600 flex-shrink-0" />
+                  <div>
+                    <p className="font-bold text-sm">Checkout Cancelled</p>
+                    <p className="text-xs text-amber-800">{checkoutMessage || 'No charge was made. You can upgrade anytime below.'}</p>
+                  </div>
+                </div>
+              )}
+
+              {(checkoutStatus === 'error' || stripeError) && (
+                <div className="p-4 bg-rose-50 border border-rose-300 rounded-2xl flex items-center gap-3 text-rose-900 shadow-sm">
+                  <AlertCircle className="h-5 w-5 text-rose-600 flex-shrink-0" />
+                  <div>
+                    <p className="font-bold text-sm">Stripe Checkout Notice</p>
+                    <p className="text-xs text-rose-800">{stripeError || checkoutMessage}</p>
+                  </div>
+                </div>
+              )}
+
+              {isTrustedStripeUrl(pendingStripeUrl) && (
+                <div className="p-4 bg-indigo-950 text-white border border-amber-400/60 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
+                  <div className="space-y-0.5">
+                    <p className="font-black text-sm flex items-center gap-2">
+                      <CreditCard className="h-4 w-4 text-amber-400" />
+                      <span>Your Stripe Checkout Session is Ready</span>
+                    </p>
+                    <p className="text-xs text-slate-300">
+                      Complete payment on Stripe; once paid, you will be redirected back here and upgraded automatically.
+                    </p>
+                  </div>
+                  <a
+                    href={pendingStripeUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-gradient-to-r from-amber-400 to-amber-500 hover:from-amber-300 hover:to-amber-400 text-slate-950 font-black text-xs rounded-xl shadow-md whitespace-nowrap transition-all"
+                  >
+                    <span>Continue to Stripe</span>
+                    <ArrowUpRight className="h-4 w-4" />
+                  </a>
+                </div>
+              )}
+
+              {isTrustedStripeUrl(pendingPortalUrl) && (
+                <div className="p-4 bg-slate-900 text-white border border-slate-700 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
+                  <div className="space-y-0.5">
+                    <p className="font-black text-sm">Stripe Billing Portal Ready</p>
+                    <p className="text-xs text-slate-300">Open Stripe to update your payment method, view invoices, or manage your subscription.</p>
+                  </div>
+                  <a
+                    href={pendingPortalUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-white text-slate-900 hover:bg-slate-100 font-black text-xs rounded-xl shadow-md whitespace-nowrap transition-all"
+                  >
+                    <span>Open Billing Portal</span>
+                    <ArrowUpRight className="h-4 w-4" />
+                  </a>
+                </div>
+              )}
+
+              {/* 3-Tier Plans Comparison */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-5 items-stretch pt-4 pb-2">
                 
-                {/* Free Plan Card */}
+                {/* Left: Free Teacher Plan Card */}
                 <div className={`bg-white rounded-3xl p-6 border-2 transition-all flex flex-col justify-between ${
-                  !isUnlimited ? 'border-indigo-600 shadow-lg' : 'border-slate-200'
+                  isFreePlan ? 'border-indigo-600 shadow-lg' : 'border-slate-200'
                 }`}>
                   <div className="space-y-4">
                     <div className="flex justify-between items-center">
                       <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">Starter Tier</span>
-                      {!isUnlimited && (
+                      {isFreePlan && (
                         <span className="px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-700 text-xs font-bold">
                           Current Plan
                         </span>
@@ -458,16 +631,16 @@ export const UserAreaModal: React.FC<UserAreaModalProps> = ({
                     </div>
                     <div>
                       <h3 className="text-2xl font-black text-slate-900">Free Teacher</h3>
-                      <p className="text-xs text-slate-500 mt-1">Perfect for single classroom needs</p>
+                      <p className="text-xs text-slate-500 mt-1">Perfect for trying out differentiated worksheets</p>
                     </div>
                     <div className="text-3xl font-black text-slate-900">
-                      $0 <span className="text-xs font-normal text-slate-400">/ forever</span>
+                      C$0 <span className="text-xs font-normal text-slate-400">/ forever</span>
                     </div>
 
                     <div className="space-y-2.5 pt-2 text-xs text-slate-600">
                       <div className="flex items-center gap-2">
                         <CheckCircle2 className="h-4 w-4 text-indigo-600 flex-shrink-0" />
-                        <span><strong>30 Free Generations</strong> every month</span>
+                        <span><strong>{FREE_MONTHLY_QUOTA} Free Generations</strong> every month</span>
                       </div>
                       <div className="flex items-center gap-2">
                         <CheckCircle2 className="h-4 w-4 text-indigo-600 flex-shrink-0" />
@@ -483,80 +656,203 @@ export const UserAreaModal: React.FC<UserAreaModalProps> = ({
                       </div>
                     </div>
                   </div>
-
-                  {isUnlimited && (
-                    <div className="pt-6">
-                      <button
-                        onClick={() => handleTogglePlan('free')}
-                        disabled={isUpdatingPlan}
-                        className="w-full py-2.5 px-4 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50 text-xs font-bold transition-all cursor-pointer"
-                      >
-                        Switch back to Free Plan
-                      </button>
-                    </div>
-                  )}
                 </div>
 
-                {/* Unlimited Pro Plan Card */}
-                <div className={`bg-gradient-to-b from-indigo-900 via-[#182449] to-slate-950 text-white rounded-3xl p-6 border-2 relative overflow-hidden flex flex-col justify-between ${
-                  isUnlimited ? 'border-amber-400 shadow-xl shadow-indigo-900/30' : 'border-amber-400/80 shadow-lg'
-                }`}>
-                  {/* Gold Badge */}
-                  <div className="absolute top-4 right-4 bg-gradient-to-r from-amber-400 to-amber-500 text-slate-950 px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-wider shadow-md">
-                    Unlimited
+                {/* Middle (Raised & Highlighted): The Teacher Plan Card */}
+                <div className="relative bg-gradient-to-b from-purple-700 via-indigo-800 to-indigo-950 text-white rounded-3xl p-6 border-2 border-amber-400 shadow-2xl shadow-purple-900/35 ring-4 ring-amber-400/20 md:-translate-y-3 md:scale-[1.03] z-10 flex flex-col justify-between transition-all">
+                  {/* Most Popular Pill */}
+                  <div className="absolute -top-3.5 left-1/2 -translate-x-1/2 bg-gradient-to-r from-amber-300 via-amber-400 to-yellow-400 text-slate-950 px-3.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider shadow-lg whitespace-nowrap">
+                    Most Popular
                   </div>
 
-                  <div className="space-y-4">
-                    <div className="text-xs font-bold text-amber-300 uppercase tracking-wider flex items-center gap-1.5">
-                      <Crown className="h-4 w-4 fill-amber-300" />
-                      <span>Professional Educator</span>
+                  <div className="space-y-4 pt-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs font-bold text-amber-300 uppercase tracking-wider flex items-center gap-1.5">
+                        <Sparkles className="h-4 w-4 text-amber-300" />
+                        <span>Educator Choice</span>
+                      </div>
+                      {isTeacherPlan && (
+                        <span className="px-2.5 py-0.5 rounded-full bg-emerald-400 text-slate-950 text-[10px] font-black uppercase">
+                          Current Plan
+                        </span>
+                      )}
                     </div>
                     <div>
-                      <h3 className="text-2xl font-black text-white">Unlimited Pro</h3>
-                      <p className="text-xs text-slate-300 mt-1">For active teachers, grade teams & tutors</p>
+                      <h3 className="text-2xl font-black text-white">The Teacher</h3>
+                      <p className="text-xs text-indigo-100/90 mt-1">Ideal for daily classroom lesson prep</p>
                     </div>
                     <div className="text-3xl font-black text-white">
-                      Unlimited <span className="text-xs font-normal text-amber-300">/ no cap</span>
+                      {TEACHER_MONTHLY_PRICE} <span className="text-xs font-normal text-amber-300">/ month</span>
                     </div>
 
-                    <div className="space-y-2.5 pt-2 text-xs text-slate-200">
+                    <div className="space-y-2.5 pt-2 text-xs text-slate-100">
                       <div className="flex items-center gap-2">
-                        <CheckCircle2 className="h-4 w-4 text-amber-400 flex-shrink-0" />
-                        <span><strong>∞ Unlimited Generations</strong> every month</span>
+                        <CheckCircle2 className="h-4 w-4 text-amber-300 flex-shrink-0" />
+                        <span>60 Generations every month</span>
                       </div>
                       <div className="flex items-center gap-2">
-                        <CheckCircle2 className="h-4 w-4 text-amber-400 flex-shrink-0" />
-                        <span>Zero monthly quota restriction</span>
+                        <CheckCircle2 className="h-4 w-4 text-amber-300 flex-shrink-0" />
+                        <span>Low monthly quota restriction</span>
                       </div>
                       <div className="flex items-center gap-2">
-                        <CheckCircle2 className="h-4 w-4 text-amber-400 flex-shrink-0" />
-                        <span>Priority streaming generation speed</span>
+                        <CheckCircle2 className="h-4 w-4 text-amber-300 flex-shrink-0" />
+                        <span>Very fast streaming generation speed</span>
                       </div>
                       <div className="flex items-center gap-2">
-                        <CheckCircle2 className="h-4 w-4 text-amber-400 flex-shrink-0" />
+                        <CheckCircle2 className="h-4 w-4 text-amber-300 flex-shrink-0" />
                         <span>Unlimited cloud worksheet storage</span>
                       </div>
                       <div className="flex items-center gap-2">
-                        <CheckCircle2 className="h-4 w-4 text-amber-400 flex-shrink-0" />
-                        <span>All future teacher tool expansions</span>
+                        <CheckCircle2 className="h-4 w-4 text-amber-300 flex-shrink-0" />
+                        <span>Secure monthly billing via Stripe</span>
                       </div>
                     </div>
                   </div>
 
-                  <div className="pt-6">
-                    {isUnlimited ? (
-                      <div className="p-3 bg-white/10 rounded-2xl text-center text-xs font-bold text-amber-300 border border-amber-400/30 flex items-center justify-center gap-2">
-                        <CheckCircle2 className="h-4 w-4" />
-                        <span>Active Plan: Unlimited Access</span>
+                  <div className="pt-6 space-y-2.5">
+                    {isTeacherPlan ? (
+                      <>
+                        <div className="p-3 bg-white/10 rounded-2xl text-center text-xs font-bold text-amber-300 border border-amber-400/30 flex items-center justify-center gap-2">
+                          <CheckCircle2 className="h-4 w-4" />
+                          <span>Active Plan: The Teacher ({TEACHER_MONTHLY_PRICE}/month)</span>
+                        </div>
+                        {onOpenStripePortal && userProfile?.stripeCustomerId && (
+                          <button
+                            type="button"
+                            onClick={handleManageBilling}
+                            disabled={isOpeningPortal}
+                            className="w-full py-2.5 px-4 bg-white/10 hover:bg-white/20 text-white border border-white/20 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50"
+                          >
+                            <CreditCard className="h-3.5 w-3.5" />
+                            <span>{isOpeningPortal ? 'Opening Stripe Portal...' : 'Manage Billing & Subscription'}</span>
+                          </button>
+                        )}
+                      </>
+                    ) : isUnlimited ? (
+                      <div className="p-3 bg-white/10 rounded-2xl text-center text-xs font-bold text-indigo-100 border border-white/15">
+                        Included in Unlimited Pro
                       </div>
                     ) : (
-                      <button
-                        onClick={() => handleTogglePlan('unlimited')}
-                        disabled={isUpdatingPlan}
-                        className="w-full py-3 px-6 bg-gradient-to-r from-amber-400 via-amber-300 to-amber-500 hover:from-amber-300 hover:to-amber-400 text-slate-950 font-black text-sm rounded-2xl shadow-lg shadow-amber-500/30 transition-all hover:scale-[1.02] active:scale-95 cursor-pointer disabled:opacity-50"
-                      >
-                        {isUpdatingPlan ? 'Activating Unlimited...' : 'Upgrade to Unlimited Now'}
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleStripeUpgrade('teacher')}
+                          disabled={checkoutLoadingPlan !== null || checkoutStatus === 'verifying'}
+                          className="w-full py-3 px-4 bg-gradient-to-r from-amber-300 via-amber-400 to-yellow-400 hover:from-amber-200 hover:to-amber-300 text-slate-950 font-black text-xs sm:text-sm rounded-2xl shadow-lg shadow-amber-500/30 transition-all hover:scale-[1.02] active:scale-95 cursor-pointer disabled:opacity-50 flex items-center justify-center gap-2"
+                        >
+                          {checkoutLoadingPlan === 'teacher' ? (
+                            <>
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                              <span>Connecting to Stripe...</span>
+                            </>
+                          ) : (
+                            <>
+                              <CreditCard className="h-4 w-4 flex-shrink-0" />
+                              <span>Upgrade to The Teacher — {TEACHER_MONTHLY_PRICE}/mo</span>
+                              <ArrowUpRight className="h-4 w-4 flex-shrink-0" />
+                            </>
+                          )}
+                        </button>
+                        <p className="text-[11px] text-center text-indigo-200">
+                          Sends {TEACHER_MONTHLY_PRICE}/mo plan directly to Stripe checkout.
+                        </p>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {/* Right: Unlimited Pro Plan Card (normal unhighlighted style) */}
+                <div className={`bg-white text-slate-900 rounded-3xl p-6 border-2 transition-all flex flex-col justify-between ${
+                  isUnlimited ? 'border-indigo-600 shadow-lg' : 'border-slate-200'
+                }`}>
+                  <div className="space-y-4">
+                    <div className="flex justify-between items-center">
+                      <span className="text-xs font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
+                        <Crown className="h-4 w-4 text-slate-400" />
+                        <span>Professional Tier</span>
+                      </span>
+                      {isUnlimited && (
+                        <span className="px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-700 text-xs font-bold">
+                          Current Plan
+                        </span>
+                      )}
+                    </div>
+                    <div>
+                      <h3 className="text-2xl font-black text-slate-900">Unlimited Pro</h3>
+                      <p className="text-xs text-slate-500 mt-1">For active teachers, grade teams & tutors</p>
+                    </div>
+                    <div className="text-3xl font-black text-slate-900">
+                      {PRO_MONTHLY_PRICE} <span className="text-xs font-normal text-slate-400">/ month</span>
+                    </div>
+
+                    <div className="space-y-2.5 pt-2 text-xs text-slate-600">
+                      <div className="flex items-center gap-2">
+                        <CheckCircle2 className="h-4 w-4 text-indigo-600 flex-shrink-0" />
+                        <span><strong>∞ Unlimited Generations</strong> every month</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <CheckCircle2 className="h-4 w-4 text-indigo-600 flex-shrink-0" />
+                        <span>Zero monthly quota restriction</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <CheckCircle2 className="h-4 w-4 text-indigo-600 flex-shrink-0" />
+                        <span>Priority streaming generation speed</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <CheckCircle2 className="h-4 w-4 text-indigo-600 flex-shrink-0" />
+                        <span>Unlimited cloud worksheet storage</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <CheckCircle2 className="h-4 w-4 text-indigo-600 flex-shrink-0" />
+                        <span>Secure monthly billing via Stripe</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="pt-6 space-y-2.5">
+                    {isUnlimited ? (
+                      <>
+                        <div className="p-3 bg-indigo-50 rounded-2xl text-center text-xs font-bold text-indigo-800 border border-indigo-200 flex items-center justify-center gap-2">
+                          <CheckCircle2 className="h-4 w-4 text-indigo-600" />
+                          <span>Active Plan: Unlimited Pro ({PRO_MONTHLY_PRICE}/month)</span>
+                        </div>
+                        {onOpenStripePortal && userProfile?.stripeCustomerId && (
+                          <button
+                            type="button"
+                            onClick={handleManageBilling}
+                            disabled={isOpeningPortal}
+                            className="w-full py-2.5 px-4 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50"
+                          >
+                            <CreditCard className="h-3.5 w-3.5" />
+                            <span>{isOpeningPortal ? 'Opening Stripe Portal...' : 'Manage Billing & Subscription'}</span>
+                          </button>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleStripeUpgrade('unlimited')}
+                          disabled={checkoutLoadingPlan !== null || checkoutStatus === 'verifying'}
+                          className="w-full py-3 px-4 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs sm:text-sm rounded-2xl shadow-sm transition-all active:scale-95 cursor-pointer disabled:opacity-50 flex items-center justify-center gap-2"
+                        >
+                          {checkoutLoadingPlan === 'unlimited' ? (
+                            <>
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                              <span>Connecting to Stripe...</span>
+                            </>
+                          ) : (
+                            <>
+                              <CreditCard className="h-4 w-4 flex-shrink-0" />
+                              <span>Upgrade to Unlimited — {PRO_MONTHLY_PRICE}/mo</span>
+                              <ArrowUpRight className="h-4 w-4 flex-shrink-0" />
+                            </>
+                          )}
+                        </button>
+                        <p className="text-[11px] text-center text-slate-400">
+                          Redirects to Stripe secure checkout.
+                        </p>
+                      </>
                     )}
                   </div>
                 </div>

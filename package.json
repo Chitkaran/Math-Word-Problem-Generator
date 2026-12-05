@@ -18,13 +18,18 @@
     "esbuild": "^0.28.2",
     "express": "^5.2.1",
     "firebase": "^12.11.0",
+    "firebase-admin": "^14.5.1",
     "lucide-react": "^1.7.0",
     "motion": "^12.38.0",
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
+    "stripe": "^23.2.0",
     "tsx": "^4.23.15",
     "typescript": "~5.8.2",
     "vite": "^6.2.0"
   },
-  "devDependencies": {}
+  "devDependencies": {
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
+    "eslint": "^10.16.0"
+  }
 }

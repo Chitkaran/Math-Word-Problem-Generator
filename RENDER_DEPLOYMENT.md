@@ -28,6 +28,7 @@ In the **Environment** section of your Render Web Service dashboard, add the fol
 |---|---|---|---|
 | `NODE_ENV` | `production` | **Yes** | Instructs Express to serve static files from `/dist` |
 | `GEMINI_API_KEY` | `AIzaSy...` | **Yes** | Your Google Gemini API key from [Google AI Studio](https://aistudio.google.com/app/apikey) |
+| `STRIPE_SECRET_KEY` | `sk_live_...` or `sk_test_...` | **Yes** | Your Stripe secret key (automatically sends C$9.99/mo or C$19.99/mo based on the selected plan) |
 
 > ℹ️ **Note on `PORT`**: You do **not** need to manually add `PORT`. Render automatically sets this environment variable and passes it to the Node server.
 
@@ -65,6 +66,7 @@ This ensures teachers can log in with Google Sign-in on your Render deployment w
 6. Scroll down to **Environment Variables**:
    - Add `NODE_ENV` = `production`
    - Add `GEMINI_API_KEY` = *your Google AI Studio key*
+   - Add `STRIPE_SECRET_KEY` = *your Stripe secret key*
 7. In **Advanced**, set **Health Check Path** to `/api/health`.
 8. Click **Deploy Web Service**.
 
